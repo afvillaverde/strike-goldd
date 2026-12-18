@@ -87,8 +87,11 @@ meas_x = x(meas_x_indices);              % names of the measured states
 
 %==================================================================
 % Scaling factors
-scaling_params = arrayfun(@(i) sym(['u_p' num2str(i)]), 1:q, 'UniformOutput', false);
-scaling_states = arrayfun(@(i) sym(['u_x' num2str(i)]), unmeas_x_indices, 'UniformOutput', false);
+% Scaling factors are real and nonzero; their sign is not fixed (a negative
+% scaling, e.g. u^2 = 1 -> u = -1 or 1, is allowed).
+scaling_params = arrayfun(@(i) sym(['u_p' num2str(i)], 'real'), 1:q, 'UniformOutput', false);
+scaling_states = arrayfun(@(i) sym(['u_x' num2str(i)], 'real'), unmeas_x_indices, 'UniformOutput', false);
+cellfun(@(s) assumeAlso(s ~= 0), [scaling_params, scaling_states]);
 
 % Parameter scaling: u_pi * parameter
 p_scaled = cell(q, 1);
@@ -108,14 +111,19 @@ end
 fexpand = expand(f);           % Expand products and remove parentheses
 f_terms = cell(size(fexpand)); % Cell array to store individual terms
 
-% Separate the summands in each component as functionally independent terms
+% Separate the summands in each component as functionally independent terms.
+% Summands with the same dependence on states/inputs (i.e. summands that
+% differ only in their parameter factors) are not functionally independent;
+% they are grouped into one term, so that they end up in the same
+% invariance equation.
+func_vars = [x(:); u(:); w(:)];
 for i = 1:length(fexpand)
-    f_terms{i} = split_terms_abs(fexpand(i));
+    f_terms{i} = split_terms_abs(fexpand(i), func_vars);
 end
 
 f_terms2 = f_terms; % Duplicate array for substitutions of parameters and unmeasured states
                     % and division by scaling factors in unmeasured states equations
-   
+
 for i=1:length(f_terms)
     for j=1:length(f_terms{i})
         f_terms{i}{j}=str2sym(f_terms{i}{j});
@@ -178,6 +186,7 @@ for i=1:numel(scaling_eqs_storage)
         new_lhs = num_lhs * den_rhs;
         new_rhs = num_rhs * den_lhs;
         eq2= (new_lhs == new_rhs);
+        eq_simpl = eq2;   % default, in case there are no common factors
         lhs_fact = factor(new_lhs);
         rhs_fact = factor(new_rhs);
         while true         
@@ -202,7 +211,22 @@ end
 % Substitute measured states with 1 to avoid redundancy
 vars = [scaling_params, scaling_states];
 vars_sym = [vars{:}];
-ecuaciones_importantes = subs([scaling_simplified_storage{:}], x(meas_x_indices), ones(numel(meas_x_indices), 1));
+% Each invariance equation must hold for ALL values of the states and
+% inputs, not only for x_measured = 1. So instead of substituting the
+% measured states by 1, the equation is split into the equations obtained
+% by setting to zero its coefficients w.r.t. states and inputs.
+indep_vars = [x(:); u(:); w(:)];
+ecuaciones_importantes = sym([]);
+for i = 1:numel(scaling_simplified_storage)
+    eq_str = string(scaling_simplified_storage{i});
+    parts  = strsplit(eq_str, '==');
+    if numel(parts) < 2
+        continue;
+    end
+    diff_expr = str2sym(parts(1)) - str2sym(parts(2));
+    new_eqs = coefficient_equations(diff_expr, indep_vars, vars_sym);
+    ecuaciones_importantes = [ecuaciones_importantes, new_eqs]; %#ok<AGROW>
+end
 
 % Separate equations into two groups: 
 % ec_impor   → equations of standard (algebraic) type
@@ -235,58 +259,69 @@ for i=1:numel(ecuaciones_importantes)
     end
 end
 
-% Solve complex equations separately
-if ~isempty(ec_imporc)
-    sol2 = solve([ec_imporc{:}], vars_sym, 'ReturnConditions', true); 
-else
-    sol2=0;
-end 
-
-% Solve standard equations
-sol = solve([ec_impor{:}], vars_sym, 'ReturnConditions', true);  
-
 %==========================================================================
-% Classify parameters based on scaling solutions
-% Create symbolic variables and associate them with original parameters
-scaling_params2 = cell(1,length(scaling_params));
-for i = 1:length(scaling_params)
-    scaling_params2{i}.symbol = sym(['u_p' num2str(i)]); % Scaling factor symbol
-    scaling_params2{i}.original = p(i);                  % Original parameter
-    var = scaling_params2{i}.symbol;
-    var_name = char(var);  
-    ovar = scaling_params2{i}.original;
-    ovar_name = char(ovar);
-    % If the scaling solution equals 1 → parameter is structurally identifiable
-    if isfield(sol, var_name) && (all(sol.(var_name) == sym(1))) ||... 
-        isfield(sol2, var_name) && (all(sol2.(var_name) == sym(1))) ;
-        identifiables{end+1} = ovar; 
-    end 
-    % If the scaling solution differs from 1 → parameter is unidentifiable
-    if isfield(sol, var_name) && (all(sol.(var_name) ~= sym(1))) ||...
-        isfield(sol2, var_name) && (all(sol.(var_name) ~= sym(1)));
-        if any(has(f,ovar_name) )
-            nonidentif{end+1}=ovar; end
+% Classification by solving the system of invariance equations.
+% solve() with 'ReturnConditions' returns, for each scaling factor, its
+% value in every solution branch, plus the free parameters of the solution
+% family (sol.parameters) and the conditions of each branch.
+%  - Model parameters are assumed real and nonzero. Branches whose conditions
+%    impose a special relation among the parameters (an equality that does
+%    not involve the free parameters of the family) are non-generic: they
+%    are not used for the main (generic) result, but each one is classified
+%    and reported separately, because on that relation the model can have an
+%    additional symmetry. No numerical values are used.
+%  - A scaling factor that depends on a free parameter of the family is
+%    free  -> unidentifiable parameter / unobservable state.
+%  - Otherwise it is fixed (equal to 1, or to a finite set of values)
+%    -> identifiable parameter / observable state.
+all_eqs = [ec_impor, ec_imporc];
+%disp(all_eqs)
+[free_scaling, not_one, solve_ok, special] = classify_by_solve(all_eqs, vars_sym, p);
+if ~solve_ok
+    % No usable solution from solve(): nothing is classified.
+    fprintf('\n >>> solve() could not return an explicit solution of the invariance equations.\n');
+    fprintf('     Parameters and states could not be classified.\n');
+else
+    % Parameters
+    for i = 1:length(scaling_params)
+        ovar = p(i);
+        if ~free_scaling(i)
+            identifiables{end+1} = ovar; %#ok<AGROW>
+        elseif any(has(f, ovar))
+            nonidentif{end+1} = ovar; %#ok<AGROW>
+        end
+    end
+
+    % Unmeasured states
+    for n = 1:numel(unmeas_x_indices)
+        ovar = x(unmeas_x_indices(n));
+        if ~free_scaling(q + n)
+            obs_states{end+1} = ovar; %#ok<AGROW>
+        else
+            unobs_states{end+1} = ovar; %#ok<AGROW>
+        end
     end
 end
 
-%==========================================================================
-% Classify states based on scaling solutions
-% Create symbolic variables and associate them with unmeasured states
-n=1;
-scaling_states2 = cell(1,length(scaling_states));
-for i = unmeas_x_indices
-    scaling_states2{n}.symbol = sym(scaling_states(n)); % Scaling factor symbol
-    scaling_states2{n}.original_name = x(i);            % Original state name
-    var = scaling_states{n};
-    var_name = char(var);
-    ovar = scaling_states2{n}.original_name;
-    n=n+1;
-    if isfield(sol, var_name) && (all(sol.(var_name) == sym(1))) || isfield(sol2, var_name) && (all(sol.(var_name) == sym(1))); %isequal((sol.(var_name)), sym(1))
-        obs_states{end+1} = ovar; 
-    end
-    if isfield(sol, var_name) && (all(sol.(var_name) ~= sym(1))) || isfield(sol2, var_name) && (all(sol.(var_name) ~= sym(1)));    
-        unobs_states{end+1} = ovar;
-    end
+% Scaling factors that are fixed but can take values other than 1
+% (only locally identifiable/observable; printed in the results summary)
+loc          = not_one(:) & ~free_scaling(:);
+local_pars   = p(loc(1:q));
+local_states = x(unmeas_x_indices(loc(q+1:end)));
+local_pars   = local_pars(:).';  local_states = local_states(:).';
+
+% Non-generic cases: special relations among the parameters for which the
+% classification differs from the generic one (possible extra symmetry).
+all_names = [p(:); x(unmeas_x_indices(:))];
+for s_i = 1:numel(special)
+    fprintf('\n >>> Special (non-generic) case:  %s\n', char(special(s_i).cond));
+    fr = special(s_i).free(:);
+    id_s  = all_names(1:q);                 id_s  = id_s(~fr(1:q));
+    nid_s = all_names(1:q);                 nid_s = nid_s(fr(1:q));
+    uo_s  = all_names(q+1:end);             uo_s  = uo_s(fr(q+1:end));
+    if ~isempty(id_s),  fprintf('     identifiable parameters:   %s\n', char(id_s.'));  end
+    if ~isempty(nid_s), fprintf('     unidentifiable parameters: %s\n', char(nid_s.')); end
+    if ~isempty(uo_s),  fprintf('     unobservable states:       %s\n', char(uo_s.'));  end
 end
 
 %==========================================================================
@@ -302,15 +337,15 @@ fprintf('\n     THEREFORE, CLAIMS ABOUT IDENTIFIABILITY OR OBSERVABILITY SHOULD 
 
 	if numel(identifiables) == numel(p)
 		fprintf('\n >>> The model is structurally identifiable:');
-		if numel(identifiables)>0, fprintf('\n     All its parameters are structurally identifiable:\n      %s \n',strjoin(cellfun(@char, identifiables, 'UniformOutput', false), ', ')); end
+		if numel(identifiables)>0, fprintf('\n     All its parameters are structurally identifiable:\n      %s \n',strjoin(cellfun(@char, identifiables, 'UniformOutput', false), ', ')); end; print_local(local_pars, 'identifiable');
         if numel(obs_states) == numel(x) && numel(obs_states)>0,fprintf('\n     All its unknown inputs are observable.'); end
 	else    
 			fprintf('\n >>> The model is structurally unidentifiable.');
-            if numel(identifiables)>0, fprintf('\n >>> These parameters are identifiable:\n      %s \n',strjoin(cellfun(@char, identifiables, 'UniformOutput', false), ', ')); end
+            if numel(identifiables)>0, fprintf('\n >>> These parameters are identifiable:\n      %s \n',strjoin(cellfun(@char, identifiables, 'UniformOutput', false), ', ')); end; print_local(local_pars, 'identifiable');
             if numel(nonidentif)>0,fprintf('\n >>> These parameters are unidentifiable:\n      %s \n',strjoin(cellfun(@char, nonidentif, 'UniformOutput', false), ', ')); end 
     end
 		
-	if numel(obs_states)>0 && numel(obs_states) ~= numel(x), fprintf('\n >>> These states are observable (and their initial conditions, if considered unknown, are identifiable):\n      %s ',strjoin(cellfun(@char, obs_states, 'UniformOutput', false), ', ')); end 
+	if numel(obs_states)>0 && numel(obs_states) ~= numel(x), fprintf('\n >>> These states are observable (and their initial conditions, if considered unknown, are identifiable):\n      %s ',strjoin(cellfun(@char, obs_states, 'UniformOutput', false), ', ')); end; print_local(local_states, 'observable'); 
 	if numel(unobs_states)>0, fprintf('\n >>> These states are unobservable (and their initial conditions, if considered unknown, are unidentifiable):\n      %s ',strjoin(cellfun(@char, unobs_states, 'UniformOutput', false), ', ')); end
   
     if numel(meas_x)>0,        fprintf('\n >>> These states are directly measured:\n      %s ',char(meas_x)); end
@@ -332,3 +367,223 @@ save(fullresultsname);
 
 end
 
+%==========================================================================
+% Local function: turn "expr == 0 for all states/inputs" into equations
+% on the coefficients of expr with respect to those variables.
+function eqs = coefficient_equations(expr, indep_vars, scale_vars)
+    [N, ~] = numden(simplify(expr));
+    N = expand(N);
+    eqs = sym([]);
+    if isequal(N, sym(0))
+        return;
+    end
+    v = intersect(symvar(N), indep_vars);
+    if isempty(v)
+        eqs = (N == 0);
+        return;
+    end
+    % Non-polynomial sub-expressions of the states/inputs (non-integer
+    % powers, exp, log, sin, ...) are replaced by auxiliary symbols. They are
+    % functionally independent of the states, so the identity must hold
+    % coefficient by coefficient in the states AND in these auxiliary
+    % symbols. (No numerical values are used.)
+    atoms = nonpoly_atoms(N, v);
+    if ~isempty(atoms)
+        aux = sym('SIMaux', [1 numel(atoms)]);
+        N   = expand(subs(N, atoms, aux));
+        v   = [v(:).', aux];
+        v   = intersect(symvar(N), v);
+    end
+    try
+        % Every coefficient w.r.t. states/inputs/auxiliary symbols must vanish
+        c = coeffs(N, v);
+    catch
+        % Could not separate coefficients: keep the whole equation
+        c = N;
+    end
+    c = c(~arrayfun(@(ci) isequal(ci, sym(0)), c));
+    % Remove factors that contain no scaling factor (parameters, numbers).
+    % Parameters are nonzero, so a factor that depends only on parameters
+    % cannot be zero and is divided out; only the factors that contain
+    % scaling factors remain. Otherwise solve() also returns degenerate
+    % branches (parameter = 0) and the classification fails.
+    c_red = sym([]);
+    for k = 1:numel(c)
+        facs = factor(c(k));
+        keep = sym(1);
+        for j = 1:numel(facs)
+            if any(ismember(symvar(facs(j)), scale_vars))
+                keep = keep * facs(j);
+            end
+        end
+        if ~isequal(keep, sym(1))
+            c_red(end+1) = keep; %#ok<AGROW>
+        end
+    end
+    c = c_red;
+    if ~isempty(c)
+        eqs = (c == 0);
+        eqs = eqs(:).';
+    end
+end
+
+%==========================================================================
+% Local function: non-polynomial sub-expressions of expr that contain
+% any of the variables v: non-integer or negative powers, and functions
+% such as exp, log or trigonometric functions of the states/inputs.
+function atoms = nonpoly_atoms(expr, v)
+    atoms = sym([]);
+    atoms = collect_atoms(expr, v, atoms);
+end
+
+function atoms = collect_atoms(e, v, atoms)
+    if isempty(intersect(symvar(e), v)) || isSymType(e, 'variable')
+        return;                                   % no state / a plain state
+    end
+    if isSymType(e, 'plus') || isSymType(e, 'times')
+        ch = children(e);
+        if ~iscell(ch), ch = num2cell(ch); end
+        for k = 1:numel(ch)
+            atoms = collect_atoms(ch{k}, v, atoms);
+        end
+        return;
+    end
+    if isSymType(e, 'power')
+        ch = children(e);
+        if ~iscell(ch), ch = num2cell(ch); end
+        base = ch{1}; ex = ch{2};
+        is_nat = isempty(symvar(ex)) && isAlways(ex >= 0, 'Unknown', 'false') ...
+                 && isAlways(floor(ex) == ex, 'Unknown', 'false');
+        if is_nat
+            atoms = collect_atoms(base, v, atoms);   % polynomial power
+            return;
+        end
+    end
+    % Any other node containing the states (non-integer power, exp, ...)
+    for k = 1:numel(atoms)
+        if isequal(atoms(k), e)
+            return;
+        end
+    end
+    atoms(end+1) = e;
+end
+
+%==========================================================================
+% Local function: classification by solving the invariance equations.
+%   free(k)    : true if scaling factor k varies along the solution family
+%   not_one(k) : true if scaling factor k is fixed but some generic branch
+%                gives a value other than 1 (only local identifiability)
+%   ok         : false if solve() gave no usable solution
+function [free, not_one, ok, special] = classify_by_solve(eq_cells, scale_vars, model_pars)
+    nv      = numel(scale_vars);
+    free    = false(1, nv);
+    not_one = false(1, nv);
+    ok      = true;
+    special = struct('cond', {}, 'free', {});
+    if isempty(eq_cells)
+        free = true(1, nv);
+        return;
+    end
+    eqs = [eq_cells{:}];
+    % Model parameters are real and nonzero (no sign is imposed): with this
+    % assumption solve() does not create branches in which a parameter is
+    % zero. The assumption is removed afterwards.
+    model_pars = model_pars(:).';
+    assume(model_pars, 'real'); arrayfun(@(v) assumeAlso(v ~= 0), model_pars);
+    cleanup = onCleanup(@() assume(model_pars, 'clear')); %#ok<NASGU>
+    sol = solve(eqs, scale_vars, 'ReturnConditions', true);
+
+    names = arrayfun(@char, scale_vars, 'UniformOutput', false);
+    if ~isfield(sol, names{1}) || isempty(sol.(names{1}))
+        ok = false;
+        return;
+    end
+    nb   = numel(sol.(names{1}));
+    zpar = sol.parameters;
+
+    % ---- separate non-generic branches: branches whose condition imposes a
+    %      special relation among the model parameters, i.e. an equation
+    %      that contains no free parameter of the solution family. They are
+    %      left out of the generic result and classified separately.
+    keep     = true(nb, 1);
+    relation = cell(nb, 1);
+    for b = 1:nb
+        parts = conj_parts(sol.conditions(b));
+        rel   = sym([]);
+        for j = 1:numel(parts)
+            pj = parts(j);
+            if isSymType(pj, 'eq') && ~isempty(symvar(pj)) && ...
+                    isempty(intersect(symvar(pj), zpar))
+                keep(b) = false;
+                rel(end+1) = pj; %#ok<AGROW>
+            elseif isempty(symvar(pj)) && ~isAlways(pj, 'Unknown', 'true')
+                keep(b) = false;                  % condition is 'false'
+                rel = sym([]);
+                break;
+            end
+        end
+        relation{b} = rel;
+    end
+
+    % ---- classify each non-generic branch on its own
+    for b = find(~keep).'
+        if isempty(relation{b})
+            continue;                             % impossible branch
+        end
+        fr = false(1, nv);
+        for k = 1:nv
+            vk = sol.(names{k})(b);
+            fr(k) = ~isempty(zpar) && ~isempty(intersect(symvar(vk), zpar));
+        end
+        cond_b = relation{b}(1);
+        for j = 2:numel(relation{b})
+            cond_b = cond_b & relation{b}(j);
+        end
+        special(end+1) = struct('cond', cond_b, 'free', fr); %#ok<AGROW>
+    end
+    if ~any(keep)
+        ok = false;
+        return;
+    end
+
+    %fprintf('\n >>> Solution of the invariance equations (generic branches):\n');
+    for k = 1:nv
+        vals_k = sol.(names{k});
+        vals_k = vals_k(keep);
+        %fprintf('     %s = %s\n', names{k}, char(vals_k.'));
+        if ~isempty(zpar) && ~isempty(intersect(symvar(vals_k), zpar))
+            free(k) = true;                       % depends on the family
+        elseif ~all(isAlways(vals_k == 1, 'Unknown', 'false'))
+            not_one(k) = true;                    % fixed, but not only 1
+        end
+    end
+    if ~isempty(zpar)
+        %fprintf('     free parameters of the solution family: %s\n', char(zpar));
+    end
+end
+
+%==========================================================================
+% Local function: split a condition "A & B & C" into its parts.
+function parts = conj_parts(c)
+    if isSymType(c, 'and')
+        ch = children(c);
+        if ~iscell(ch), ch = num2cell(ch); end
+        parts = sym([]);
+        for k = 1:numel(ch)
+            parts = [parts, conj_parts(ch{k})]; %#ok<AGROW>
+        end
+    else
+        parts = c;
+    end
+end
+
+%==========================================================================
+% Local function: print the parameters/states that are only locally
+% identifiable/observable (their scaling factor takes a finite set of
+% values, e.g. 1 and -1), right after the identifiable/observable ones.
+function print_local(vars, what)
+    if ~isempty(vars)
+        names = arrayfun(@char, vars, 'UniformOutput', false);
+        fprintf('\n     Only locally(Discrete Symmetry):\n      %s  \n ',strjoin(names, ', '));
+    end
+end
